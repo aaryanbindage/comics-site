@@ -1,11 +1,11 @@
 services:
   - type: web
-    name: comics-site
-    runtime: static
-    buildCommand: node build.js
-    staticPublishPath: .
+    name: comic-at-the-door
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
     envVars:
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_ANON_KEY
+      - key: MONGODB_URI
         sync: false

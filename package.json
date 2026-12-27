@@ -1,0 +1,23 @@
+{
+  "name": "comics-site",
+  "version": "2.0.0",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.24.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "manage": "node --env-file-if-exists=.env manage.js",
+    "migrate": "node --env-file-if-exists=.env migrate-from-supabase.js",
+    "test": "node tests/migrate.js && node tests/ui/run.js && node tests/e2e/run-local.js",
+    "test:live": "node --env-file-if-exists=.env tests/e2e/live.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "mongodb": "^8.0.0"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^12.1.0"
+  }
+}

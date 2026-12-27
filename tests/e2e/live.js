@@ -1,24 +1,23 @@
-// End-to-end test of the LIVE site against the REAL Supabase project, in headless Chrome (phone size).
+// End-to-end test of the running site in headless Chrome (phone size).
 //
-//   node tests/e2e/live.js
-//       Public checks only: login page, wrong login, bad/reset/crafted links. Touches no accounts.
+//   npm run test:live
+//       With MONGODB_URI in .env, walks a whole reader journey on SITE_URL with a throwaway
+//       @example.com account (deleted afterwards): invite -> wrong email -> accept -> close tab ->
+//       choose password -> gallery -> images -> log out/in -> used link -> reset -> deleted account.
+//       Without it, only public checks: login page, wrong login, bad/crafted links.
 //
-//   SUPABASE_SERVICE_KEY=... node tests/e2e/live.js
-//       Also walks a whole reader journey with a throwaway @example.com account (deleted afterwards):
-//       invite -> wrong email -> accept -> close tab -> choose password -> gallery -> images ->
-//       tab switch -> revisit -> log out/in -> used link -> password reset -> deleted account.
-//       test-invite.ps1 runs this for you and supplies the key; it is never saved.
+//   node tests/e2e/run-local.js runs all of this, plus uploading and deleting, against a local server.
 //
 // Needs Node 22+ (built-in WebSocket) and Chrome or Edge. Exit code 1 if anything fails.
 const fs = require('fs'), os = require('os'), path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const { findChrome } = require('../chrome');
+const { connect } = require('../../db');
 
-const SITE = (process.env.SITE_URL || 'https://comics-site.onrender.com').replace(/\/$/, '');
-const SERVICE = process.env.SUPABASE_SERVICE_KEY;
-const MOCK = !!process.env.E2E_MOCK; // set by run-mock.js: Supabase is the local stand-in
-const SB_PATTERN = MOCK ? String.raw`/^http:\/\/127\.0\.0\.1:\d+\/sb$/` : String.raw`/^https:\/\/[a-z0-9]+\.supabase\.co$/`;
+const SITE = (process.env.SITE_URL || '').replace(/\/$/, '');
+if (!SITE) { console.error('Set SITE_URL (see .env.example).'); process.exit(1); }
+const LOCAL = !!process.env.E2E_LOCAL; // set by run-local.js: a throwaway database, so writing comics is fine
 const results = [];
 const check = (name, cond, extra = '') => {
   const line = (cond ? 'PASS ' : 'FAIL ') + name + (cond || extra === '' ? '' : '  [' + extra + ']');
@@ -151,10 +150,14 @@ async function publicChecks(tab) {
   await tab.waitShown('auth');
   check('live: login page appears', true);
   check('live: page title', (await tab.eval('document.title')) === 'Comic At The Door', await tab.eval('document.title'));
-  check('live: Supabase library is served by the site itself (no outside CDN)',
-    await tab.eval("typeof supabase.createClient === 'function' && Array.from(document.scripts).every(function(s){return !s.src || s.src.indexOf(location.origin) === 0})"));
-  check(MOCK ? 'mock: connected to the stand-in Supabase' : 'live: connected to the real Supabase project',
-    await tab.eval(`${SB_PATTERN}.test(window.SUPABASE_URL) && String(window.SUPABASE_ANON_KEY).length > 40`));
+  check('live: every script is served by the site itself (no outside CDN)',
+    await tab.eval("typeof api === 'object' && Array.from(document.scripts).every(function(s){return !s.src || s.src.indexOf(location.origin) === 0})"));
+  for (const p of ['comics', 'images/x.png']) {
+    const r = await fetch(`${SITE}/api/${p}`);
+    check(`live: strangers can't read /api/${p}`, r.status === 401, r.status);
+  }
+  const src = await fetch(SITE + '/server.js');
+  check('live: server files are not public', src.status === 404, src.status);
   check('live: hidden from search engines', await tab.eval("!!document.querySelector('meta[name=robots][content*=noindex]')"));
   check('live: security policy present', await tab.eval("!!document.querySelector('meta[http-equiv=Content-Security-Policy]')"));
   check('live: no sideways scrolling on a phone', await tab.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'));
@@ -164,7 +167,7 @@ async function publicChecks(tab) {
   await tab.fill('password', 'definitely-wrong-' + rand());
   await tab.submit('auth-form');
   const loginMsg = await tab.waitMsg('auth-msg');
-  check('live: wrong login gets a friendly message from real Supabase', /Wrong email or password/.test(loginMsg), loginMsg);
+  check('live: wrong login gets a friendly message', /Wrong email or password/.test(loginMsg), loginMsg);
 
   await tab.goto(SITE + '/?otp=000000&type=invite');
   await tab.waitShown('accept');
@@ -172,7 +175,7 @@ async function publicChecks(tab) {
   await tab.fill('accept-email', nobody);
   await tab.submit('accept-form');
   const acceptMsg = await tab.waitMsg('accept-msg');
-  check('live: bad invite code gets a clear message from real Supabase', /doesn't match this link/.test(acceptMsg), acceptMsg);
+  check('live: bad invite code gets a clear message', /doesn't match this link/.test(acceptMsg), acceptMsg);
   check('live: stays on the accept page after a bad code', (await tab.shown()) === 'accept', await tab.shown());
 
   await tab.goto(SITE + '/?otp=000000&type=recovery');
@@ -190,29 +193,13 @@ async function publicChecks(tab) {
   check('live: a link cut short when pasted falls back to login', true);
 }
 
-// ---------- Full reader journey (needs the service key) ----------
-async function journey(browser, tab) {
-  await tab.goto(SITE + '/');
-  await tab.waitShown('auth');
-  const SB = await tab.eval('window.SUPABASE_URL');
-  if (!new RegExp(SB_PATTERN.slice(1, -1)).test(SB || '')) throw new Error('could not read the Supabase address from the live site: ' + SB);
-  const adminApi = async (method, p, body) => {
-    const r = await fetch(SB + '/auth/v1' + p, {
-      method,
-      headers: { apikey: SERVICE, Authorization: 'Bearer ' + SERVICE, 'Content-Type': 'application/json' },
-      body: body && JSON.stringify(body),
-    });
-    const t = await r.text();
-    if (!r.ok) throw new Error(`${method} ${p} -> ${r.status} ${t}`);
-    return t ? JSON.parse(t) : null;
-  };
+// ---------- Full reader journey (needs MONGODB_URI) ----------
+async function journey(browser, tab, store) {
   const email = `comic-e2e-${rand()}@example.com`;
-  let userId = null, deleted = false;
   try {
-    const inv = await adminApi('POST', '/admin/generate_link', { type: 'invite', email, redirect_to: SITE, data: { needs_password: true } });
-    userId = inv.id;
-    check('journey: invite created for throwaway account', !!inv.email_otp);
-    const link = `${SITE}/?otp=${inv.email_otp}&type=invite`;
+    const inv = await store.createLink(email);
+    check('journey: invite created for throwaway account', inv.type === 'invite');
+    const link = `${SITE}/?otp=${inv.token}&type=invite`;
 
     await tab.goto(link);
     await tab.waitShown('accept');
@@ -257,20 +244,7 @@ async function journey(browser, tab) {
       check('journey: empty archive shows "No comics yet"', /No comics yet/.test(await tab2.text('empty')));
     }
 
-    const comicsReqs = () => tab2.requests.filter((u) => u.includes('/rest/v1/comics')).length;
-    const before = comicsReqs();
-    await tab2.eval("Object.defineProperty(document,'visibilityState',{configurable:true,get:function(){return 'visible'}}); document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus')); true");
-    await sleep(3000);
-    check('journey: switching tabs does not reload or duplicate the gallery',
-      comicsReqs() === before && (await tab2.eval("document.querySelectorAll('#grid .comic').length")) === n, `${comicsReqs()} vs ${before}`);
-
-    // POSTs ask for new image links; GETs to the same path are just image downloads.
-    const signReqs = () => tab2.requests.filter((u) => u.startsWith('POST ') && u.includes('/storage/v1/object/sign')).length;
-    const signBefore = signReqs();
-    await tab2.goto(SITE + '/');
-    await tab2.waitShown('gallery,userbar');
-    await sleep(1500);
-    if (n > 0) check('journey: next visit reuses saved image links (faster, less bandwidth)', signReqs() === signBefore, `${signReqs() - signBefore} new link requests`);
+    if (LOCAL) await adminJourney(tab2, store, email);
 
     await tab2.goto(link);
     await tab2.waitShown('accept');
@@ -282,7 +256,7 @@ async function journey(browser, tab) {
     await tab2.eval("document.getElementById('logout').click(), true");
     await tab2.waitShown('auth');
     check('journey: log out works', true);
-    check('journey: log out wipes saved image links', (await tab2.eval("localStorage.getItem('cad-image-links')")) === null);
+    check('journey: comics are refused after logging out', (await tab2.eval("fetch('/api/comics').then(function(r){return r.status})")) === 401);
 
     await tab2.fill('email', email);
     await tab2.fill('password', 'wrong-' + rand());
@@ -302,8 +276,9 @@ async function journey(browser, tab) {
     await tab2.submit('accept-form');
     check('journey: used invite link in a logged-out browser explains it was used', /expired or was already used/.test(await tab2.waitMsg('accept-msg')));
 
-    const rec = await adminApi('POST', '/admin/generate_link', { type: 'recovery', email, redirect_to: SITE });
-    await tab2.goto(`${SITE}/?otp=${rec.email_otp}&type=recovery`);
+    const rec = await store.createLink(email);
+    check('journey: existing account gets a reset link', rec.type === 'recovery', rec.type);
+    await tab2.goto(`${SITE}/?otp=${rec.token}&type=recovery`);
     await tab2.waitShown('accept');
     check('journey: reset link shows reset wording', /Reset your password/.test(await tab2.text('accept-title')));
     await tab2.fill('accept-email', email);
@@ -328,8 +303,7 @@ async function journey(browser, tab) {
     await tab2.waitShown('gallery,userbar');
     check('journey: new password works', true);
 
-    await adminApi('DELETE', '/admin/users/' + userId);
-    deleted = true;
+    await store.removeUser(email);
     await tab2.goto(SITE + '/');
     await tab2.waitShown('auth');
     check('journey: deleted account is logged out with an explanation', /no longer valid/.test(await tab2.waitMsg('auth-msg')), await tab2.text('auth-msg'));
@@ -337,32 +311,73 @@ async function journey(browser, tab) {
     await tab2.collectCsp();
     return firstTabErrors.concat(tab2.errors, tab2.csp);
   } finally {
-    if (userId && !deleted) {
-      try { await adminApi('DELETE', '/admin/users/' + userId); console.log(`(throwaway account ${email} deleted)`); }
-      catch (e) { console.log(`Could not delete ${email}; remove it in Supabase > Authentication > Users. (${e.message})`); }
-    } else if (deleted) console.log(`(throwaway account ${email} deleted)`);
+    await store.removeUser(email);
+    console.log(`(throwaway account ${email} deleted)`);
   }
 }
 
+// ---------- Uploading and deleting (local only) ----------
+async function adminJourney(tab, store, email) {
+  const upload = () => tab.eval(`(async function(){
+    var c = document.createElement('canvas'); c.width = 40; c.height = 30; c.getContext('2d').fillRect(0, 0, 40, 30);
+    var blob = await new Promise(function(r){ c.toBlob(r, 'image/png') });
+    var f = new FormData(); f.append('title', 'E2E comic'); f.append('published_on', '2026-01-02'); f.append('description', 'hi'); f.append('file', blob, 'x.png');
+    return fetch('/api/comics', { method: 'POST', headers: { 'X-Comics': '1' }, body: f }).then(function(r){ return r.status });
+  })()`);
+  check('admin: a reader cannot upload, even by calling the server directly', (await upload()) === 403);
+  check('admin: requests without our header are refused (other sites cannot post)',
+    (await tab.eval("fetch('/api/logout',{method:'POST'}).then(function(r){return r.status})")) === 403);
+
+  await store.setAdmin(email, true);
+  await tab.goto(SITE + '/');
+  await tab.waitShown('admin,gallery,userbar');
+  await tab.eval(`(async function(){
+    var c = document.createElement('canvas'); c.width = 40; c.height = 30; c.getContext('2d').fillRect(0, 0, 40, 30);
+    var blob = await new Promise(function(r){ c.toBlob(r, 'image/png') });
+    var dt = new DataTransfer(); dt.items.add(new File([blob], 'Page 1.png', { type: 'image/png' }));
+    document.getElementById('c-file').files = dt.files;
+  })()`);
+  await tab.fill('c-title', 'E2E "comic" <b>');
+  await tab.fill('c-date', '2026-01-02');
+  await tab.fill('c-desc', 'Line é 🎄');
+  await tab.submit('upload-form');
+  await tab.waitFor("document.getElementById('upload-msg').textContent === 'Uploaded!'", 20000, 'upload to finish');
+  await tab.waitFor("(function(){var i=document.querySelector('#grid img');return i && i.complete && i.naturalWidth === 40})()", 20000, 'uploaded image to show');
+  check('admin: uploaded comic and its image show', true);
+  check('admin: title and description survive exactly', (await tab.eval("document.querySelector('#grid h3').textContent + '|' + document.querySelector('#grid .desc').textContent")) === 'E2E "comic" <b>|Line é 🎄');
+  const src = await tab.eval("document.querySelector('#grid img').getAttribute('src')");
+  check('admin: strangers cannot open the image address', (await fetch(SITE + src)).status === 401);
+  check('admin: images are not re-downloaded when unchanged', (await tab.eval(`fetch(${JSON.stringify(src)}).then(async function(r){var e=r.headers.get('etag');return (await fetch(${JSON.stringify(src)},{cache:'no-store',headers:{'If-None-Match':e}})).status})`)) === 304);
+
+  await tab.eval("window.confirm = function(){return true}, document.querySelector('#grid button.danger').click(), true");
+  await tab.waitFor("document.querySelectorAll('#grid .comic').length === 0", 20000, 'comic to disappear');
+  check('admin: deleting removes the comic and its stored image', (await store.images.find().toArray()).length === 0);
+  await store.setAdmin(email, false);
+  await tab.goto(SITE + '/');
+  await tab.waitShown('gallery,userbar');
+}
+
 (async () => {
-  let browser;
+  let browser, store;
   try {
     browser = await launchChrome();
     const tab = await Tab.open(browser.cdp);
     await publicChecks(tab);
     await tab.collectCsp();
     let problems = tab.errors.concat(tab.csp);
-    if (SERVICE) {
+    if (process.env.MONGODB_URI) {
+      store = await connect(process.env.MONGODB_URI);
       const jt = await Tab.open(browser.cdp);
-      problems = problems.concat(await journey(browser, jt));
+      problems = problems.concat(await journey(browser, jt, store));
     } else {
-      console.log('(full reader journey skipped: run test-invite.ps1 to include it)');
+      console.log('(full reader journey skipped: set MONGODB_URI to include it)');
     }
     check('live: no JavaScript errors or security-policy violations', problems.length === 0, problems.join(' | '));
   } catch (e) {
     check('test run finished', false, e.message);
   } finally {
     if (browser) browser.close();
+    if (store) await store.close();
   }
   const fail = results.filter((r) => r.startsWith('FAIL')).length;
   console.log(`\n${results.length - fail} passed, ${fail} failed`);
