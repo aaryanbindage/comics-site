@@ -1,42 +1,59 @@
 # Comic At The Door
 
-Static site + Supabase (auth, Postgres, private Storage). Deployed on Render.
+An invite-only comics site: a small Node server with MongoDB Atlas (free tier) for accounts, comics and images. Deployed on Render.
 
-## 1. Supabase
-1. Create a project at supabase.com.
-2. SQL Editor → paste and run `supabase.sql`.
-3. Authentication → Sign In / Providers (or Settings) → turn OFF "Allow new users to sign up". Invite-only from now on.
-4. Authentication → URL Configuration: set Site URL to your Render URL and add it under Redirect URLs (invite links land there).
-5. **Invite people with `invite.ps1`, not the dashboard's "Invite user" button.** Without custom SMTP, Supabase's built-in email only reaches your own team's addresses, so dashboard invites never arrive for readers. `invite.ps1` makes the link and you send it yourself. Run `test-invite.ps1` to check everything works.
-   Invite your own email first. Open the link it gives you, set a password on the site, then run in the SQL editor:
-   ```sql
-   insert into public.admins (user_id) select id from auth.users where email = 'you@example.com';
-   ```
-   Log out/in: an upload form appears for you only. Invite everyone else the same way.
-6. Settings → API: copy the Project URL and the `anon` public key.
+- `server.js`: serves `public/` and the API, and enforces every access rule
+- `db.js`: everything stored in MongoDB (images are in GridFS)
+- `manage.js`: invite, list, promote and remove people
+- `migrate-from-supabase.js`: one-time copy from the old Supabase project
+
+## 1. MongoDB Atlas
+1. Create a **Free** cluster at cloud.mongodb.com.
+2. Database Access → add a user with a generated password and the "Read and write to any database" role.
+3. Network Access → allow the outbound IP ranges Render lists for your service (service page → Connect → Outbound), plus your own IP for the commands below. `0.0.0.0/0` also works, but then the password is the only lock.
+4. Connect → Drivers: copy the connection string and add the database name `comics` before the `?`:
+   `mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/comics?retryWrites=true&w=majority`
+5. On your computer (Node 22.24 or newer): `npm install`, copy `.env.example` to `.env`, fill it in.
 
 ## 2. Render
-1. Push this folder to a GitHub repo.
-2. Render → New → Static Site (or Blueprint using `render.yaml`).
-3. Build command: `node build.js`, publish directory: `.`
-4. Environment variables: `SUPABASE_URL`, `SUPABASE_ANON_KEY`.
+New → **Web Service** from this repo (or Blueprint using `render.yaml`). Build `npm ci --omit=dev`, start `npm start`, health check `/healthz`, and set `MONGODB_URI`. Put the service's address in `.env` as `SITE_URL`.
 
-## Inviting people
-- `invite.ps1` makes one link per person and copies a ready-to-send message. Send each person only the newest link: making another link for the same email cancels the earlier one. Links last 24 hours and work once.
-- Someone who already has an account automatically gets a password-reset link instead.
+## 3. Moving from Supabase
+A Render static site can't be turned into a web service, so the new site runs beside the old one until you switch.
+
+1. Create the token at supabase.com/dashboard/account/tokens, then run (PowerShell: set the two with `$env:NAME = '...'` first):
+   ```sh
+   SUPABASE_ACCESS_TOKEN=... SUPABASE_PROJECT_REF=... npm run migrate
+   ```
+   It only reads from Supabase. Existing passwords and admins carry over; everyone just has to log in once more. Invite links made before the switch stop working, so send new ones.
+2. Check it: `npm run test:live`, then log in yourself and look through the comics.
+3. Stop uploading on the old site, run the migration one last time, and send readers to the new address. To keep the old address working, set the old static site's build command to `mkdir -p moved`, its publish directory to `moved`, and add a redirect from `/*` to the new address.
+4. Revoke the token. Once you're happy, delete the Supabase project.
+
+Starting fresh instead? `npm run manage -- invite you@example.com`, then `npm run manage -- admin you@example.com`.
+
+## Managing people
+```sh
+npm run manage                        # invite people one after another
+npm run manage -- list
+npm run manage -- admin EMAIL         # may upload comics (unadmin to undo)
+npm run manage -- remove EMAIL        # delete the account, log it out everywhere
+```
+Nothing is emailed: you get a ready-to-send message on your clipboard. Send each person only the newest link, since another link for the same email cancels the earlier one. Links last 24 hours and work once. Someone who already has a password automatically gets a reset link instead.
 
 ## Testing
-- `node tests/ui/run.js`: every screen and edge case in headless Chrome with a fake Supabase (no network).
-- `node tests/e2e/run-mock.js`: the full reader journey (invite → password → gallery → reset → deleted account) with the real page and real supabase-js library, against a local stand-in for Supabase. No network or token needed.
-- `node tests/e2e/live.js`: the live site against the real Supabase project; public checks only, touches no accounts.
-- `test-invite.ps1`: Supabase settings, the invite/reset backend, and a full reader journey in a real browser on the live site with a throwaway account (deleted afterwards). Run this after any change.
+- `npm test`: everything below except the live test, on your computer. Needs Chrome or Edge; downloads a temporary MongoDB the first time.
+  - `tests/migrate.js`: the Supabase copy
+  - `tests/ui/run.js`: every screen and edge case with a fake API
+  - `tests/e2e/run-local.js`: the full reader and admin journey with the real server
+- `npm run test:live`: the reader journey on the live site with a throwaway account (deleted afterwards).
 
 ## Security
-- Only logged-in users can read the `comics` table and the private `comics` bucket (images load via 6-hour signed URLs, cached in the browser and wiped on log out).
-- Only users listed in `admins` can insert/delete comics or files; enforced by Row Level Security, not the UI.
-- Never put the `service_role` key in this site. Only the anon key.
-- Signups and anonymous sign-ins are disabled in Supabase, so only invited emails have accounts. To revoke access, delete the user under Authentication → Users.
-- The Supabase library is served from `vendor/` (verified against npm's published hash), not a CDN. A Content-Security-Policy only allows scripts from this site and connections to Supabase.
+- The browser never talks to MongoDB. Comics and images need a login; uploading and deleting need an admin.
+- Passwords are bcrypt hashes. Login cookies are HttpOnly, and the database holds only hashes of login and invite codes.
+- Images are checked with the server on every view, so removing someone cuts off images too.
+- `MONGODB_URI` gives full access to everything. Keep it in Render and your `.env` only; never commit it.
 
-## Keeping it running
-- Supabase pauses free projects after about 7 days with no activity. If the site stops logging people in, open the Supabase dashboard and click **Restore**.
+## Free tier limits
+- Render puts a free web service to sleep after 15 minutes without visitors; the next visit takes about a minute to load.
+- Atlas Free holds 512 MB, roughly 1,000 comics at 500 KB each, and has no backups. Keep your original images.

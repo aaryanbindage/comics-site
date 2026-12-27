@@ -1,4 +1,4 @@
-// UI flow tests: serves the site with a fake Supabase and drives it in headless Chrome.
+// UI flow tests: serves the site with a fake API and drives it in headless Chrome.
 // Run:  node tests/ui/run.js        (exit code 1 if anything fails)
 const http = require('http'), fs = require('fs'), path = require('path'), os = require('os');
 const { spawn } = require('child_process');
@@ -9,13 +9,13 @@ const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 const srv = http.createServer((req, res) => {
   let rel = decodeURIComponent(req.url.split('?')[0].split('#')[0]);
   if (rel === '/') rel = '/index.html';
-  const p = path.join(root, rel);
+  const p = path.join(root, rel.startsWith('/tests/') ? '' : 'public', rel);
   if (!p.startsWith(root) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) { res.writeHead(404); return res.end(); }
   let body = fs.readFileSync(p);
   if (rel === '/index.html') {
-    // Swap the real library for the fake; everything else (CSP included) is the real page.
-    const html = body.toString().replace('vendor/supabase-2.45.4.min.js', 'tests/ui/fake-supabase.js');
-    if (html === body.toString()) throw new Error('index.html no longer loads vendor/supabase-2.45.4.min.js');
+    // Swap the real API client for the fake; everything else (CSP included) is the real page.
+    const html = body.toString().replace('api.js', 'tests/ui/fake-api.js');
+    if (html === body.toString()) throw new Error('index.html no longer loads api.js');
     body = Buffer.from(html);
   }
   res.writeHead(200, { 'Content-Type': types[path.extname(p)] || 'application/octet-stream' });
